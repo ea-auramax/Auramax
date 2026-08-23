@@ -1,0 +1,215 @@
+// EA Auramax - licensing platform data model
+// Next.js + Prisma + PostgreSQL
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ------------------------- USERS -------------------------
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  passwordHash  String
+  name          String?
+  role          UserRole  @default(CLIENT)   // MENTOR | CLIENT | ADMIN
+  createdAt     DateTime  @default(now())
+
+  mentorships   MentorProfile[]
+  subscriptions Subscription[] @relation("ClientSubscriptions")
+  licenses      License[]
+}
+
+enum UserRole {
+  MENTOR
+  CLIENT
+  ADMIN
+}
+
+// ---------------------- MENTOR ---------------------------
+// A mentor is a user who creates and publishes strategies.
+model MentorProfile {
+  id           String   @id @default(cuid())
+  userId       String   @unique
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  displayName  String
+  bio          String?
+  handle       String   @unique
+  isApproved   Boolean  @default(false)
+  stripeAccountId String?  // Stripe Connect account id for mentor payouts
+  createdAt    DateTime @default(now())
+
+  strategies   Strategy[]
+  followers    Subscription[]
+}
+
+// -------------------- STRATEGY --------------------------
+model Strategy {
+  id           String   @id @default(cuid())
+  mentorId     String
+  mentor       MentorProfile @relation(fields: [mentorId], references: [id], onDelete: Cascade)
+  name         String
+  description  String?
+  instruments  String[]     // e.g. ["XAUUSD","GBPUSD",...]
+  profile      StrategyProfile @default(SCALP)  // SCALP | AGGRESSIVE_SCALP | SWING
+  isPublished  Boolean  @default(false)
+
+  // --- subscription pricing ---
+  priceUsd     Decimal  @default(49.99)
+  priceCryptoUsd Decimal @default(49.99) // equivalent in USDT/BNB
+  currency     String   @default("USD")
+  billingCycle BillingCycle @default(MONTHLY) // MONTHLY | QUARTERLY | YEARLY
+  isActive     Boolean  @default(true)
+
+  // --- default strategy parameters pushed to the EA on activation ---
+  riskPerTrade     Float @default(1.0)
+  maxDailyLoss     Float @default(3.0)
+  maxDrawdown      Float @default(10.0)
+  maxPositions     Int   @default(1)
+  maxPerSymbol     Int   @default(1)
+  maxSpread        Float @default(50)
+  tpslMode         String @default("ATR")
+  rr               Float @default(2.0)
+  breakEvenAtR     Float @default(1.0)
+  partialAtR       Float @default(1.5)
+  partialPercent   Float @default(50)
+  trailStartR      Float @default(2.0)
+  trailATRMult     Float @default(1.0)
+  sessionStart     String @default("")
+  sessionEnd       String @default("")
+  newsFilter       Boolean @default(false)
+  configVersion    Int    @default(1)
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  subscriptions Subscription[]
+  licenseIssues License[]
+  performance  PerformanceMetric[]
+}
+
+enum StrategyProfile {
+  SCALP
+  AGGRESSIVE_SCALP
+  SWING
+}
+
+enum BillingCycle {
+  MONTHLY
+  QUARTERLY
+  YEARLY
+}
+
+// ------------------- SUBSCRIPTION ------------------------
+model Subscription {
+  id           String   @id @default(cuid())
+  clientId     String
+  client       User     @relation("ClientSubscriptions", fields: [clientId], references: [id], onDelete: Cascade)
+  strategyId   String
+  strategy     Strategy @relation(fields: [strategyId], references: [id])
+  mentorId     String
+  mentor       MentorProfile @relation(fields: [mentorId], references: [id])
+  status       SubStatus @default(ACTIVE) // ACTIVE | CANCELED | PAST_DUE
+  priceUsd     Decimal
+  billingCycle BillingCycle
+  paymentMethod String // stripe | crypto
+  stripeSubId  String?  @unique
+  cryptoTxId   String?
+  startsAt     DateTime
+  renewsAt     DateTime
+  createdAt    DateTime @default(now())
+
+  licenses     License[]
+}
+
+enum SubStatus {
+  ACTIVE
+  CANCELED
+  PAST_DUE
+}
+
+// ---------------------- LICENSE --------------------------
+// One license key per client-strategy. The EA calls /api/license/verify
+// with this key; the server returns active status + strategy params.
+model License {
+  id           String   @id @default(cuid())
+  key          String   @unique
+  clientId     String
+  client       User     @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  strategyId   String
+  strategy     Strategy @relation(fields: [strategyId], references: [id])
+  subscriptionId String
+  subscription Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+
+  status       LicenseStatus @default(ACTIVE) // ACTIVE | EXPIRED | REVOKED
+  maxActivations Int   @default(1)   // number of devices allowed
+  activations  Int    @default(0)
+  lastDeviceId String?
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+  revokedAt    DateTime?
+}
+
+enum LicenseStatus {
+  ACTIVE
+  EXPIRED
+  REVOKED
+}
+
+// ------------------ PERFORMANCE --------------------------
+// Telemetry the EA reports back so mentor + client dashboards show
+// live performance. Aggregated in real-time from this table.
+model PerformanceMetric {
+  id           String   @id @default(cuid())
+  licenseId    String
+  license      License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  strategyId   String
+  strategy     Strategy @relation(fields: [strategyId], references: [id])
+  symbol       String
+  direction    String          // BUY | SELL
+  volume       Float
+  entryPrice   Float
+  exitPrice    Float
+  pnl          Float
+  pnlPct       Float
+  reason       String          // SL | TP | PARTIAL | TRAIL | MANUAL
+  openedAt     DateTime
+  closedAt     DateTime @default(now())
+  accountEquity Float
+  createdAt    DateTime @default(now())
+
+  @@index([strategyId, closedAt])
+}
+
+// ---------------------- PAYMENT --------------------------
+model Payment {
+  id          String   @id @default(cuid())
+  subscriptionId String?
+  subscription Subscription? @relation(fields: [subscriptionId], references: [id])
+  clientId    String
+  client      User     @relation(fields: [clientId], references: [id])
+  mentorId    String
+  amountUsd   Decimal
+  currency    String   @default("USD")
+  method      String   // stripe | crypto
+  status      PayStatus @default(PENDING)
+  stripePaymentIntentId String? @unique
+  cryptoNetwork String?
+  cryptoAddress String?
+  cryptoAmount Double?
+  providerTx  String?
+  createdAt   DateTime @default(now())
+
+  @@index([clientId, createdAt])
+}
+
+enum PayStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  REFUNDED
+}
